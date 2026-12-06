@@ -35,7 +35,15 @@ Numpad + (Increase drum volume)\
 Numpad - (Decrease drum volume)\
 Control + Shift + B (Switch wallpapers)\
 Control + Shift + O (Change wallpaper opacity)\
-Control + Shift + M (Change screen margins)
+Control + Shift + M (Change screen margins)\
+Control + Shift + S (Enable or Disable synthesizer)
+
+In synthesizer mode:\
+z (Octave Down)\
+x (Octave Up)\
+c (Switch Patch)\
+\-  (Synth Volume Down)\
+\+ (Synth Volume Up)
 
 ## To build from source:
 
