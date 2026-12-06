@@ -83,6 +83,45 @@ static const char *sequence_for(uint8_t key,int shift) {
     }
 }
 
+/* Piano mapping: white A S D F G H J K L ; and black W E T Y U O P.
+   Semitone offsets start at C4 (octave is adjustable in synth mode). */
+static int synth_note(uint8_t key){
+    switch(key){
+    case 0x04:return 0;  /* A */
+    case 0x1a:return 1;  /* W */
+    case 0x16:return 2;  /* S */
+    case 0x08:return 3;  /* E */
+    case 0x07:return 4;  /* D */
+    case 0x09:return 5;  /* F */
+    case 0x17:return 6;  /* T */
+    case 0x0a:return 7;  /* G */
+    case 0x1c:return 8;  /* Y */
+    case 0x0b:return 9;  /* H */
+    case 0x18:return 10; /* U */
+    case 0x0d:return 11; /* J */
+    case 0x0e:return 12; /* K */
+    case 0x12:return 13; /* O */
+    case 0x0f:return 14; /* L */
+    case 0x13:return 15; /* P */
+    case 0x33:return 16; /* ; */
+    default:return -1;
+    }
+}
+static void emit_note(XsshKeySink sink,void *ctx,int note,int down){
+    XsshKeyEvent event={down?XSSH_KEY_SYNTH_DOWN:XSSH_KEY_SYNTH_UP,(unsigned char)note,NULL};
+    sink(ctx,event);
+}
+static int synth_bend_key(uint8_t key){
+    if(key==0x2f)return 1; /* [ */
+    if(key==0x30)return 2; /* ] */
+    return 0;
+}
+static void emit_bend(XsshKeySink sink,void *ctx,int bend,int down){
+    XsshKeyEvent event={down?XSSH_KEY_SYNTH_BEND_DOWN:XSSH_KEY_SYNTH_BEND_UP,
+                        (unsigned char)bend,NULL};
+    sink(ctx,event);
+}
+
 static void send_key(XsshHidKeys *s,uint8_t key,uint8_t mods,
                      XsshKeySink sink,void *ctx) {
     int shift=(mods & MOD_SHIFT)!=0;
@@ -91,6 +130,16 @@ static void send_key(XsshHidKeys *s,uint8_t key,uint8_t mods,
     unsigned char ch;
     const char *seq;
 
+    if(ctrl && shift && key==0x16){
+        emit_special(sink,ctx,XSSH_KEY_SYNTH_TOGGLE);return;
+    }
+    if(s->synth_mode && !ctrl && !alt){
+        if(key==0x06){emit_special(sink,ctx,XSSH_KEY_SYNTH_PRESET);return;} /* C */
+        int bend=synth_bend_key(key);
+        if(bend){emit_bend(sink,ctx,bend,1);return;}
+        int note=synth_note(key);
+        if(note>=0){emit_note(sink,ctx,note,1);return;}
+    }
     /* Ctrl+= (Shift not required; Ctrl+Shift+= also works) / Ctrl+minus. These are local
        XSSH shortcuts and must never reach the remote shell. */
     if(ctrl && (key==0x2e || key==0x57)) {
@@ -156,17 +205,37 @@ static void send_key(XsshHidKeys *s,uint8_t key,uint8_t mods,
 }
 
 void xssh_hid_keys_reset(XsshHidKeys *s) {memset(s,0,sizeof(*s));}
+void xssh_hid_keys_set_synth_mode(XsshHidKeys *s,int enabled){
+    s->synth_mode=enabled?1:0;
+}
 
 void xssh_hid_keys_report(XsshHidKeys *s,const uint8_t report[8],
                           uint32_t now_ms,XsshKeySink sink,void *ctx) {
     uint8_t next_repeat=0;
     /* HID rollover/error usages 0x01..0x03 must not be treated as releases. */
     for(int i=2;i<8;i++)if(report[i]>=1 && report[i]<=3)return;
+    /* Physical key releases are essential for sustained synth notes.
+       Only perform this translation in synth mode; ordinary SSH input is
+       unaffected when the overlay is closed. */
+    if(s->synth_mode){
+        for(int i=2;i<8;i++){
+            uint8_t key=s->previous[i];
+            if(key && !in_report(report,key)){
+                int note=synth_note(key);
+                if(note>=0)emit_note(sink,ctx,note,0);
+                int bend=synth_bend_key(key);
+                if(bend)emit_bend(sink,ctx,bend,0);
+            }
+        }
+    }
     for(int i=2;i<8;i++) {
         uint8_t key=report[i];
         if(!key || in_report(s->previous,key))continue;
         send_key(s,key,report[0],sink,ctx);
-        if(key!=0x39 && key!=0x53 && !(key>=0x59 && key<=0x62) && !(report[0]&MOD_CTRL && (key==0x50 || key==0x4f)))next_repeat=key;
+        if(key!=0x39 && key!=0x53 && !(key>=0x59 && key<=0x62) &&
+           !(s->synth_mode && (synth_note(key)>=0 || synth_bend_key(key) || key==0x06)) &&
+           !((report[0]&MOD_CTRL) && (report[0]&MOD_SHIFT) && key==0x16) &&
+           !(report[0]&MOD_CTRL && (key==0x50 || key==0x4f)))next_repeat=key;
     }
     if(next_repeat) {
         s->repeat_key=next_repeat;

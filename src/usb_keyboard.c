@@ -18,6 +18,7 @@ static unsigned int queue_head,queue_tail;
 static HID_DEV_T *active;
 static XsshHidKeys keys;
 static int connected;
+static int requested_synth_mode;
 static unsigned int report_overflow;
 
 /* Runs in the USB transfer callback context: DO NOT call SDL or libssh2 here.
@@ -38,6 +39,7 @@ static void on_report(HID_DEV_T *dev,uint16_t ep,int err,uint8_t *buf,uint32_t n
 void xssh_usb_keyboard_init(void) {
     active=NULL;
     connected=0;
+    requested_synth_mode=0;
     __atomic_store_n(&queue_head,0,__ATOMIC_RELAXED);
     __atomic_store_n(&queue_tail,0,__ATOMIC_RELAXED);
     xssh_hid_keys_reset(&keys);
@@ -53,6 +55,11 @@ static HID_DEV_T *find_keyboard(void) {
         p=p->next;
     }
     return NULL;
+}
+
+void xssh_usb_keyboard_set_synth_mode(int enabled){
+    requested_synth_mode=enabled?1:0;
+    xssh_hid_keys_set_synth_mode(&keys,requested_synth_mode);
 }
 
 int xssh_usb_keyboard_connected(void) {return connected;}
@@ -71,6 +78,7 @@ void xssh_usb_keyboard_poll(uint32_t now_ms,XsshKeySink sink,void *ctx) {
                          __atomic_load_n(&queue_tail,__ATOMIC_ACQUIRE),
                          __ATOMIC_RELEASE);
         xssh_hid_keys_reset(&keys);
+        xssh_hid_keys_set_synth_mode(&keys,requested_synth_mode);
     }
     if(!active && present) {
         /* Protocol 0 is the standard 8-byte Boot Keyboard format. */
@@ -85,6 +93,7 @@ void xssh_usb_keyboard_poll(uint32_t now_ms,XsshKeySink sink,void *ctx) {
     if(__atomic_exchange_n(&report_overflow,0u,__ATOMIC_ACQ_REL)){
         /* Never trust stale held-key state after losing a HID report. */
         xssh_hid_keys_reset(&keys);
+        xssh_hid_keys_set_synth_mode(&keys,requested_synth_mode);
         __atomic_store_n(&queue_head,__atomic_load_n(&queue_tail,__ATOMIC_ACQUIRE),__ATOMIC_RELEASE);
     }
     for(;;) {

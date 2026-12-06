@@ -14,4 +14,7 @@ int xssh_audio_poll(int volume, uint64_t *played, uint32_t *queued);
 int xssh_audio_stop(void);
 int xssh_audio_close(void);
 int xssh_audio_faulted(void);
+/* Other audio voices may hold the nxAudio engine while the MP3 worker exits. */
+int xssh_audio_hold(void);
+void xssh_audio_unhold(void);
 #endif

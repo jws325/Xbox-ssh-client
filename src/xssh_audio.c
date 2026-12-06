@@ -18,6 +18,14 @@ typedef struct {
     int in_use;
 } AudioSlot;
 
+static atomic_uint audio_holds;
+static SDL_SpinLock audio_lifecycle_lock;
+/* The MP3 worker may run at realtime priority. Never busy-spin on a lock
+   owned by the lower-priority UI thread: yield to avoid priority inversion. */
+static void audio_lifecycle_acquire(void){
+    while(!SDL_AtomicTryLock(&audio_lifecycle_lock))SDL_Delay(1);
+}
+
 static struct {
     nxAudioVoice voice;
     AudioSlot slots[2];
@@ -46,19 +54,39 @@ int xssh_audio_faulted(void)
 
 int xssh_audio_open(void)
 {
-    if(nxAudioFaulted())return 0;
-    if(output.initialized)return 1;
+    /* Only one thread may initialize/shut down the shared Xbox APU. The
+       MP3 decode worker runs independently of the main-thread synth. */
+    audio_lifecycle_acquire();
+    if(nxAudioFaulted()){
+        SDL_AtomicUnlock(&audio_lifecycle_lock);
+        return 0;
+    }
+    if(output.initialized){
+        SDL_AtomicUnlock(&audio_lifecycle_lock);
+        return 1;
+    }
     nxAudioInitParams parameters = {0};
-    if(!nxAudioInit(&parameters))return 0;
+    if(!nxAudioInit(&parameters)){
+        SDL_AtomicUnlock(&audio_lifecycle_lock);
+        return 0;
+    }
     output.initialized=1;
     for(unsigned i=0;i<2;i++){
         output.slots[i].data=MmAllocateContiguousMemoryEx(
             SLOT_BYTES,0,0xFFFFFFFF,PAGE_SIZE,PAGE_READWRITE);
         if(!output.slots[i].data){
-            xssh_audio_close();
+            /* No voice has been created yet; rollback the partial init. */
+            for(unsigned j=0;j<2;j++){
+                if(output.slots[j].data)MmFreeContiguousMemory(output.slots[j].data);
+                output.slots[j].data=NULL;
+            }
+            nxAudioShutdown();
+            output.initialized=0;
+            SDL_AtomicUnlock(&audio_lifecycle_lock);
             return 0;
         }
     }
+    SDL_AtomicUnlock(&audio_lifecycle_lock);
     return 1;
 }
 
@@ -171,20 +199,50 @@ int xssh_audio_poll(int volume, uint64_t *played, uint32_t *queued)
     return 1;
 }
 
+int xssh_audio_hold(void)
+{
+    /* Pin the device BEFORE checking/init, so a concurrent MP3 close does
+       not shut down the APU while the synth creates its own voice. */
+    atomic_fetch_add_explicit(&audio_holds,1u,memory_order_acq_rel);
+    if(!xssh_audio_open()){
+        atomic_fetch_sub_explicit(&audio_holds,1u,memory_order_acq_rel);
+        return 0;
+    }
+    return 1;
+}
+
+void xssh_audio_unhold(void)
+{
+    atomic_fetch_sub_explicit(&audio_holds,1u,memory_order_acq_rel);
+}
+
 int xssh_audio_close(void)
 {
+    audio_lifecycle_acquire();
     if(!xssh_audio_stop()){
-        nxAudioShutdown(); /* detach CPU callbacks, retain uncertain DMA allocations */
+        /* Hardware fault: DMA ownership may be uncertain. */
+        nxAudioShutdown();
+        SDL_AtomicUnlock(&audio_lifecycle_lock);
         return 0;
+    }
+    /* A different audio voice is still active (e.g. XSSH synth). Stop the
+       MP3 voice but leave the entire APU and shared buffers allocated. */
+    if(atomic_load_explicit(&audio_holds,memory_order_acquire)){
+        SDL_AtomicUnlock(&audio_lifecycle_lock);
+        return 1;
     }
     if(output.initialized){
         nxAudioShutdown();
-        if(nxAudioFaulted())return 0;
+        if(nxAudioFaulted()){
+            SDL_AtomicUnlock(&audio_lifecycle_lock);
+            return 0;
+        }
         output.initialized=0;
     }
     for(unsigned i=0;i<2;i++){
         if(output.slots[i].data)MmFreeContiguousMemory(output.slots[i].data);
         output.slots[i].data=NULL;
     }
+    SDL_AtomicUnlock(&audio_lifecycle_lock);
     return 1;
 }

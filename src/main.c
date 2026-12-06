@@ -35,6 +35,8 @@
 #include "xssh_saver.h"
 #include "xssh_mp3.h"
 #include "xssh_drums.h"
+#include "xssh_synth.h"
+#include "xssh_audio.h"
 #include "xssh_gpu.h"
 
 #define WIDTH g_screen_width
@@ -168,6 +170,7 @@ typedef struct {
     XsshSaver saver;
     XsshMp3 music;
     XsshDrums drums;
+    XsshSynth synth;
     SDL_Texture *wallpaper_texture;
     int wallpaper_width,wallpaper_height;
     char wallpaper_current[256];
@@ -987,6 +990,56 @@ static void display_margin_clear(App *a){
     }
     display_margin_apply(a);
 }
+static void draw_synth_overlay(App *a){
+    if(!a->synth.active)return;
+    /* All dimensions are integer pixels; margins are already applied by the
+       renderer viewport. This avoids fractional scaling/blur on CRT output. */
+    int panel_w=WIDTH-24;
+    if(panel_w>1000)panel_w=1000;
+    if(panel_w<220)return;
+    int panel_h=HEIGHT>=700?210:155;
+    int x=(WIDTH-panel_w)/2;
+    int y=HEIGHT-panel_h-34;
+    if(y<32)y=32;
+    XsshRgb frame={40,180,110};
+    XsshRgb panel={8,28,24};
+    XsshRgb white={232,242,232};
+    XsshRgb black={15,26,23};
+    XsshRgb lit={55,234,132};
+    rect(a,x,y,panel_w,panel_h,panel);
+    outline(a,x,y,panel_w,panel_h,frame);
+    char line[120];
+    snprintf(line,sizeof(line),"SYNTH %d/%d: %s | C PRESET | OCT %d VOL %d%%",
+             xssh_synth_preset(&a->synth)+1,XSSH_SYNTH_PRESET_COUNT,
+             xssh_synth_preset_name(&a->synth),a->synth.octave,a->synth.volume);
+    text_at(a,x+10,y+10,line,frame,(panel_w-20)/8);
+    int key_x=x+10,key_y=y+31;
+    int key_w=(panel_w-20)/10;
+    int key_h=panel_h-42;
+    const int white_notes[10]={0,2,4,5,7,9,11,12,14,16};
+    const char *white_keys="ASDFGHJKL;";
+    for(int i=0;i<10;i++){
+        int active=(atomic_load_explicit(&a->synth.held_mask,memory_order_relaxed)&(1u<<white_notes[i]));
+        int px=key_x+i*key_w;
+        XsshRgb color=active?lit:white;
+        rect(a,px,key_y,key_w-2,key_h,color);
+        char key[2]={white_keys[i],0};
+        text_at(a,px+(key_w-8)/2,key_y+key_h-19,key,black,1);
+    }
+    const int black_notes[7]={1,3,6,8,10,13,15};
+    const int black_left[7]={0,1,3,4,5,7,8};
+    const char *black_keys="WETYUOP";
+    for(int i=0;i<7;i++){
+        int px=key_x+(black_left[i]+1)*key_w-key_w/3;
+        int bw=key_w*2/3;
+        if(bw<12)bw=12;
+        int active=(atomic_load_explicit(&a->synth.held_mask,memory_order_relaxed)&(1u<<black_notes[i]));
+        rect(a,px,key_y,bw,key_h*3/5,active?lit:black);
+        char key[2]={black_keys[i],0};
+        text_at(a,px+(bw-8)/2,key_y+key_h*3/5-16,key,active?black:white,1);
+    }
+}
+
 static void render(App *a) {
     XsshThemeColors c=xssh_theme_colors(a->settings.theme);
     /* A stage change invalidates the *whole* display, not just the terminal
@@ -1157,6 +1210,7 @@ static void render(App *a) {
               xssh_software_keyboard_visible() ?
                   "D-PAD/A TYPE B ENTER X BACK" : "USB TYPE B ENTER X BACK");
      text_at(a,4,HEIGHT-17,footer,c.foreground,79);}
+    draw_synth_overlay(a);
     if(a->gpu_active){
         /* Flush SDL's software command queue before NV2A reads the pixels. */
         SDL_RenderPresent(a->renderer);
@@ -1630,6 +1684,52 @@ static int drum_volume(App *a,int direction){
     if(!a->drums.enabled)return 0;
     xssh_drums_volume(&a->drums,direction);drum_notice(a);return 1;
 }
+static int synth_key(SDL_Keycode k){
+    switch(k){
+    case SDLK_a:return 0; case SDLK_w:return 1;
+    case SDLK_s:return 2; case SDLK_e:return 3;
+    case SDLK_d:return 4; case SDLK_f:return 5;
+    case SDLK_t:return 6; case SDLK_g:return 7;
+    case SDLK_y:return 8; case SDLK_h:return 9;
+    case SDLK_u:return 10;case SDLK_j:return 11;
+    case SDLK_k:return 12;case SDLK_o:return 13;
+    case SDLK_l:return 14;case SDLK_p:return 15;
+    case SDLK_SEMICOLON:return 16;
+    default:return -1;
+    }
+}
+static void synth_note_event(App *a,int note,int down){
+    xssh_synth_key(&a->synth,note,down);
+    a->ui_status_dirty=1;
+}
+static void synth_toggle(App *a){
+    if(!xssh_synth_toggle(&a->synth)){
+        status_bar_only(a,"SYNTH audio unavailable");
+        return;
+    }
+    xssh_usb_keyboard_set_synth_mode(a->synth.active);
+    a->cache_valid=0; /* Repaint the old keyboard region on close. */
+    a->term.dirty=1;
+    a->ui_status_dirty=1;
+    status_bar_only(a,a->synth.active?"SYNTH ON - A/S/D/F/G/H/J/K/L/; + black keys":"SYNTH OFF");
+}
+static void synth_octave(App *a,int dir){
+    xssh_synth_octave(&a->synth,dir);a->ui_status_dirty=1;
+}
+static void synth_volume(App *a,int dir){
+    xssh_synth_volume(&a->synth,dir);a->ui_status_dirty=1;
+}
+static void synth_preset_next(App *a){
+    int idx=xssh_synth_next_preset(&a->synth);
+    char line[100];
+    snprintf(line,sizeof(line),"SYNTH PRESET %d/%d: %s",idx+1,
+             XSSH_SYNTH_PRESET_COUNT,xssh_synth_preset_name(&a->synth));
+    status_bar_only(a,line);
+    a->ui_status_dirty=1;
+}
+static void synth_bend(App *a,int side,int down){
+    xssh_synth_bend(&a->synth,side,down);a->ui_status_dirty=1;
+}
 static void keyboard_event(App*a,const SDL_KeyboardEvent *e) {
     if((e->keysym.mod & (KMOD_CTRL|KMOD_SHIFT))==(KMOD_CTRL|KMOD_SHIFT) &&
        e->keysym.sym==SDLK_o){
@@ -1709,16 +1809,55 @@ static void keyboard_event(App*a,const SDL_KeyboardEvent *e) {
    sequences, including Ctrl+C, Ctrl+D, arrows, Home/End and function keys. */
 static void usb_key_event(void *ctx,XsshKeyEvent event) {
     App *a=(App*)ctx;
+    if(event.kind==XSSH_KEY_SYNTH_TOGGLE){
+        if(a->saver_active)saver_stop(a);
+        synth_toggle(a);
+        a->last_input_ms=SDL_GetTicks();
+        return;
+    }
+    /* The synth captures ordinary typing, but the independent numpad drum
+       instrument and its Ctrl+Space toggle must work simultaneously. */
+    if(event.kind==XSSH_KEY_DRUM_TOGGLE){drum_toggle(a);return;}
+    if(a->drums.enabled && event.kind==XSSH_KEY_DRUM_PAD){drum_pad(a,event.byte);return;}
+    if(a->drums.enabled && event.kind==XSSH_KEY_DRUM_UP){drum_volume(a,1);return;}
+    if(a->drums.enabled && event.kind==XSSH_KEY_DRUM_DOWN){drum_volume(a,-1);return;}
+    if(a->synth.active){
+        if(event.kind==XSSH_KEY_SYNTH_DOWN || event.kind==XSSH_KEY_SYNTH_UP){
+            if(a->saver_active)saver_stop(a);
+            synth_note_event(a,event.byte,event.kind==XSSH_KEY_SYNTH_DOWN);
+            a->last_input_ms=SDL_GetTicks();
+            return;
+        }
+        if(event.kind==XSSH_KEY_SYNTH_BEND_DOWN || event.kind==XSSH_KEY_SYNTH_BEND_UP){
+            if(a->saver_active)saver_stop(a);
+            synth_bend(a,event.byte==1?-1:1,event.kind==XSSH_KEY_SYNTH_BEND_DOWN);
+            a->last_input_ms=SDL_GetTicks();
+            return;
+        }
+        /* A physical C keydown is a one-shot preset change, never sent to SSH. */
+        if(event.kind==XSSH_KEY_SYNTH_PRESET){
+            if(a->saver_active)saver_stop(a);
+            synth_preset_next(a);
+            a->last_input_ms=SDL_GetTicks();
+            return;
+        }
+        /* Capture the keyboard locally while the piano popup is open. */
+        if(event.kind==XSSH_KEY_TEXT && event.byte=='z')synth_octave(a,-1);
+        else if(event.kind==XSSH_KEY_TEXT && event.byte=='x')synth_octave(a,1);
+        else if(event.kind==XSSH_KEY_TEXT && event.byte=='-')synth_volume(a,-1);
+        else if(event.kind==XSSH_KEY_TEXT && (event.byte=='+' || event.byte=='='))synth_volume(a,1);
+        a->last_input_ms=SDL_GetTicks();
+        return;
+    }
+    if(event.kind==XSSH_KEY_SYNTH_PRESET ||
+       event.kind==XSSH_KEY_SYNTH_UP || event.kind==XSSH_KEY_SYNTH_BEND_UP ||
+       event.kind==XSSH_KEY_SYNTH_BEND_DOWN)return;
     /* Drum controls must remain playable without waking the screensaver. */
     if(event.kind==XSSH_KEY_WALLPAPER_MARGIN){wallpaper_margin_step(a);return;}
     if(event.kind==XSSH_KEY_WALLPAPER_NEXT){wallpaper_next(a);return;}
     if(event.kind==XSSH_KEY_WALLPAPER_OPACITY){
         wallpaper_step(a);return;
     }
-    if(event.kind==XSSH_KEY_DRUM_TOGGLE){drum_toggle(a);return;}
-    if(a->drums.enabled && event.kind==XSSH_KEY_DRUM_PAD){drum_pad(a,event.byte);return;}
-    if(a->drums.enabled && event.kind==XSSH_KEY_DRUM_UP){drum_volume(a,1);return;}
-    if(a->drums.enabled && event.kind==XSSH_KEY_DRUM_DOWN){drum_volume(a,-1);return;}
     a->last_input_ms=SDL_GetTicks();
     if(a->saver_active){saver_stop(a);return;}
     if(event.kind==XSSH_KEY_DRUM_PAD){
@@ -1785,6 +1924,12 @@ static void usb_key_event(void *ctx,XsshKeyEvent event) {
     case XSSH_KEY_WALLPAPER_NEXT:
     case XSSH_KEY_WALLPAPER_OPACITY:
     case XSSH_KEY_WALLPAPER_MARGIN:
+    case XSSH_KEY_SYNTH_TOGGLE:
+    case XSSH_KEY_SYNTH_DOWN:
+    case XSSH_KEY_SYNTH_UP:
+    case XSSH_KEY_SYNTH_BEND_DOWN:
+    case XSSH_KEY_SYNTH_BEND_UP:
+    case XSSH_KEY_SYNTH_PRESET:
         /* Already handled before this switch. */
         break;
     }
@@ -1849,6 +1994,7 @@ int main(void) {
     if(!a)return 1;
     a->sock=-1;a->running=1;
     xssh_mp3_init(&a->music);
+    xssh_synth_init(&a->synth);
     a->drums.volume=70;
     a->last_input_ms=SDL_GetTicks();
     term_init(&a->term);
@@ -1967,6 +2113,56 @@ int main(void) {
         uint64_t cpu_loop_start=SDL_GetPerformanceCounter();
         SDL_Event ev;
         while(SDL_PollEvent(&ev)){
+            if(ev.type==SDL_TEXTINPUT && a->synth.active)continue;
+            if(ev.type==SDL_KEYDOWN &&
+               (ev.key.keysym.mod & KMOD_CTRL) && (ev.key.keysym.mod & KMOD_SHIFT) &&
+               ev.key.keysym.sym==SDLK_s){
+                if(!ev.key.repeat){
+                    if(a->saver_active)saver_stop(a);
+                    synth_toggle(a);
+                    a->last_input_ms=SDL_GetTicks();
+                }
+                a->swallow_drum_text=1;
+                continue;
+            }
+            if(a->synth.active && ev.type==SDL_KEYDOWN){
+                SDL_Keycode key=ev.key.keysym.sym;
+                int drum_toggle_key=(ev.key.keysym.mod & KMOD_CTRL) && key==SDLK_SPACE;
+                int drum_pad_key=a->drums.enabled &&
+                    ((key>=SDLK_KP_0 && key<=SDLK_KP_9) ||
+                     key==SDLK_KP_PLUS || key==SDLK_KP_MINUS);
+                if(drum_toggle_key || drum_pad_key){
+                    if(!ev.key.repeat)keyboard_event(a,&ev.key);
+                    continue;
+                }
+            }
+            if(a->synth.active && (ev.type==SDL_KEYDOWN || ev.type==SDL_KEYUP)){
+                SDL_Keycode key=ev.key.keysym.sym;
+                int note=synth_key(key);
+                if((key==SDLK_LEFTBRACKET || key==SDLK_RIGHTBRACKET) &&
+                   (ev.type==SDL_KEYUP || !(ev.key.keysym.mod & (KMOD_CTRL|KMOD_ALT)))){
+                    if(!ev.key.repeat){
+                        if(a->saver_active)saver_stop(a);
+                        synth_bend(a,key==SDLK_LEFTBRACKET?-1:1,ev.type==SDL_KEYDOWN);
+                    }
+                }else if(note>=0 && !(ev.key.keysym.mod & (KMOD_CTRL|KMOD_ALT))){
+                    if(!ev.key.repeat){
+                        if(a->saver_active)saver_stop(a);
+                        synth_note_event(a,note,ev.type==SDL_KEYDOWN);
+                    }
+                }else if(ev.type==SDL_KEYDOWN && !ev.key.repeat){
+                    if(key==SDLK_c && !(ev.key.keysym.mod&(KMOD_CTRL|KMOD_ALT))){
+                        if(a->saver_active)saver_stop(a);
+                        synth_preset_next(a);
+                    }
+                    if(key==SDLK_z)synth_octave(a,-1);
+                    if(key==SDLK_x)synth_octave(a,1);
+                    if(key==SDLK_MINUS || key==SDLK_KP_MINUS)synth_volume(a,-1);
+                    if(key==SDLK_EQUALS || key==SDLK_PLUS || key==SDLK_KP_PLUS)synth_volume(a,1);
+                }
+                a->last_input_ms=SDL_GetTicks();
+                continue; /* Never forward piano input to the remote shell. */
+            }
             if(ev.type==SDL_TEXTINPUT && a->swallow_drum_text){
                 a->swallow_drum_text=0;continue;
             }
@@ -2032,7 +2228,14 @@ int main(void) {
              a->last_network_poll=now;
              xssh_network_poll(&a->network);
          }
-         xssh_usb_keyboard_poll(now,usb_key_event,a);}
+         int keyboard_was_connected=xssh_usb_keyboard_connected();
+         xssh_usb_keyboard_set_synth_mode(a->synth.active);
+         xssh_usb_keyboard_poll(now,usb_key_event,a);
+         if(keyboard_was_connected && !xssh_usb_keyboard_connected() && a->synth.active){
+             xssh_synth_all_off(&a->synth);
+             a->ui_status_dirty=1;
+         }}
+        /* Key-up events from the HID decoder release held piano notes. */
         poll_pad(a);
         /* USB HID and controller input are also sent in the same iteration. */
         ssh_flush_outgoing(a);
@@ -2098,6 +2301,10 @@ int main(void) {
              }
          }
         }
+        if(!a->running && !xssh_synth_shutdown(&a->synth)){
+            a->running=1;
+            status_bar_only(a,"Synth audio shutdown pending; exit again when stopped");
+        }
         if(!a->running && !xssh_drums_shutdown(&a->drums)){
             a->running=1;
             status_bar_only(a,"Drum audio shutdown pending; exit again when stopped");
@@ -2130,6 +2337,9 @@ int main(void) {
     xssh_led_restore();
     disconnect(a);
     libssh2_exit();
+    /* All separate voices are stopped; release any shared nxAudio engine
+       retained after the MP3 worker exited while the synth was active. */
+    (void)xssh_audio_close();
     if(a->pad)SDL_GameControllerClose(a->pad);
     if(a->term_cache)SDL_DestroyTexture(a->term_cache);
     if(a->wallpaper_texture)SDL_DestroyTexture(a->wallpaper_texture);

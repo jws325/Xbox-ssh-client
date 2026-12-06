@@ -4,7 +4,7 @@
 XBE_TITLE = XSSH\ SSH\ Terminal
 # No automatic XISO: XSSH requires a writable seed beside the executable.
 # GEN_XISO = XSSH.iso
-NXDK_DIR ?= $(CURDIR)/../nxdk
+NXDK_DIR ?= $(HOME)/nxdk
 NXDK_NET = y
 NXDK_SDL = y
 NXDK_USB_ENABLE_HID = y
@@ -23,7 +23,7 @@ TLS_C = aes asn1parse asn1write base64 bignum bignum_core bignum_mod bignum_mod_
 
 SRCS = $(CURDIR)/src/main.c $(CURDIR)/src/connect_form.c $(CURDIR)/src/known_hosts.c $(CURDIR)/src/font_size.c $(CURDIR)/src/font_style.c $(CURDIR)/src/terminal.c $(CURDIR)/src/theme.c $(CURDIR)/src/rng.c \
        $(CURDIR)/src/usb_keyboard.c $(CURDIR)/src/hid_keys.c \
-       $(CURDIR)/src/xssh_led.c $(CURDIR)/src/xssh_saver.c $(CURDIR)/src/xssh_mp3.c \
+       $(CURDIR)/src/xssh_led.c $(CURDIR)/src/xssh_saver.c $(CURDIR)/src/xssh_mp3.c $(CURDIR)/src/xssh_drums.c $(CURDIR)/src/xssh_synth.c \
        $(CURDIR)/src/video_modes.c $(CURDIR)/src/video_xbox.c \
        $(CURDIR)/src/network_config.c $(CURDIR)/src/network_xbox.c
 SRCS += $(addprefix $(SSHROOT)/src/,$(addsuffix .c,$(SSH_C)))
@@ -46,7 +46,27 @@ SRCS += $(CURDIR)/src/xssh_audio.c
 SRCS += $(NXAUDIO_ROOT)/audio_core.c $(NXAUDIO_ROOT)/audio_voice.c $(NXAUDIO_ROOT)/audio_buffer.c
 NXDK_CFLAGS += -I$(NXAUDIO_ROOT)/include
 
+# GPU presentation uses pbGL/pbkit, while SDL stays responsible for CPU
+# bitmap rasterization and controller/USB input.
+# To build without pbGL: make GPU_ACCELERATION=n (SDL software path).
+GPU_ACCELERATION ?= y
+PBGL_DIR ?= $(CURDIR)/third_party/pbgl
+ifeq ($(GPU_ACCELERATION),y)
+SRCS += $(CURDIR)/src/xssh_gpu.c
+NXDK_CFLAGS += -I$(PBGL_DIR)/include
+else
+SRCS += $(CURDIR)/src/xssh_gpu_stub.c
+endif
+
 include $(NXDK_DIR)/Makefile
+
+ifeq ($(GPU_ACCELERATION),y)
+ifeq ($(wildcard $(PBGL_DIR)/config_pbgl.make),)
+$(error pbGL not found at $(PBGL_DIR): run ./tools/fetch-pbgl.sh or build GPU_ACCELERATION=n)
+endif
+include $(PBGL_DIR)/config_pbgl.make
+main.exe: $(PBGL_LIB)
+endif
 
 
 # A writable hard-drive release: make (or make release) assembles the three
@@ -62,6 +82,8 @@ release: $(OUTPUT_DIR)/default.xbe $(CURDIR)/xssh.cfg $(CURDIR)/tools/make-seed.
 	@mkdir -p "$(RELEASE_DIR)"
 	@cp -f "$(OUTPUT_DIR)/default.xbe" "$(RELEASE_DIR)/default.xbe"
 	@cp -f "$(CURDIR)/xssh.cfg" "$(RELEASE_DIR)/xssh.cfg"
+	@mkdir -p "$(RELEASE_DIR)/wallpapers"
+	@cp -f "$(CURDIR)/wallpapers/README.txt" "$(RELEASE_DIR)/wallpapers/README.txt"
 	@if [ -e "$(RELEASE_DIR)/xssh-seed.bin" ]; then \
 	    test -f "$(RELEASE_DIR)/xssh-seed.bin" && \
 	    test "$$(wc -c < "$(RELEASE_DIR)/xssh-seed.bin")" -eq 64 || { \
@@ -73,3 +95,10 @@ release: $(OUTPUT_DIR)/default.xbe $(CURDIR)/xssh.cfg $(CURDIR)/tools/make-seed.
 	@python3 "$(CURDIR)/tools/create-demo-saver.py" "$(RELEASE_DIR)/screensaver.xsv" --if-missing
 	@echo "[ RELEASE ] verified interactive-login XBE -> $(RELEASE_DIR)"
 	@sha256sum "$(RELEASE_DIR)/default.xbe" "$(OUTPUT_DIR)/default.xbe"
+
+# Bundled drum samples are copied beside the release executable.
+.PHONY: drum-assets
+drum-assets:
+	@mkdir -p "$(RELEASE_DIR)/drums"
+	@cp -f "$(CURDIR)/drums/"*.wav "$(RELEASE_DIR)/drums/"
+release: drum-assets
